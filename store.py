@@ -4,12 +4,33 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from .html_render import render_chunks
+
+
+MEDIA_RE = re.compile(r'MEDIA:(\S+)')
+VOICE_EXTS = {'.ogg', '.oga', '.opus', '.mp3', '.m4a', '.wav'}
+
+
+def split_media(text: str):
+    """Pull Hermes ``MEDIA:<path>`` tags (and the ``[[audio_as_voice]]`` hint) out of a reply.
+    Returns (clean text, [(path, as_voice)]); audio files go out as Telegram voice notes."""
+    if 'MEDIA:' not in (text or ''):
+        return text, []
+    found = []
+    for match in MEDIA_RE.finditer(text):
+        path = match.group(1).rstrip('.,;)]>\'"`')
+        if path and path not in [p for p, _ in found]:
+            found.append((path, Path(path).suffix.lower() in VOICE_EXTS))
+    clean = MEDIA_RE.sub('', text).replace('[[audio_as_voice]]', '')
+    clean = re.sub(r'[ \t]+\n', '\n', clean)
+    clean = re.sub(r'\n{3,}', '\n\n', clean).strip()
+    return clean, found
 
 
 class Store:
@@ -95,6 +116,10 @@ class Store:
 
     @staticmethod
     def enqueue(db, key: str, text: str, kind='final', ready=0):
+        text, attachments = split_media(text)
+        for index, (path, voice) in enumerate(attachments):
+            db.execute("INSERT OR IGNORE INTO outbox(id,body,html,kind,created,ready) VALUES (?,?,?,?,?,?)",
+                       (f"{key}:media{index}", path, None, 'voice' if voice else 'document', time.time(), ready))
         for index, chunk in enumerate(render_chunks(text)):
             if not chunk['plain'].strip():
                 continue

@@ -1,0 +1,73 @@
+"""Outbound MEDIA: tags become Telegram voice/document sends, never literal text."""
+import importlib.util
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('telegram_mirror_media_out', ROOT / '__init__.py',
+                                             submodule_search_locations=[str(ROOT)])
+package = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = package
+spec.loader.exec_module(package)
+from telegram_mirror_media_out.mirror import Mirror
+from telegram_mirror_media_out.store import split_media
+
+
+@pytest.fixture
+def mirror(tmp_path):
+    settings = dict(chat_id=123, allowlist=[123], user_label='Owner', bot_label='Test Bot',
+                    profile='test', hermes_executable='/unused')
+    delivery = Mock()
+    delivery.session.return_value = 'canonical'
+    api = Mock()
+    api.send.return_value = {'message_id': 12}
+    api.send_file.return_value = {'message_id': 13}
+    return Mirror(tmp_path, settings, api=api, delivery=delivery)
+
+
+def drain(m):
+    for _ in range(20):
+        m.store.set('next_send_at', 0)
+        m.send_one()
+
+
+def outbox(m):
+    with m.store.tx() as db:
+        return [dict(r) for r in db.execute('SELECT * FROM outbox ORDER BY seq')]
+
+
+def test_split_media_strips_tags_and_hint():
+    text, files = split_media('Here you go\n\nMEDIA:/x/cache/audio/a.ogg\n[[audio_as_voice]]')
+    assert text == 'Here you go'
+    assert files == [('/x/cache/audio/a.ogg', True)]
+    assert split_media('no media') == ('no media', [])
+    assert split_media('MEDIA:/x/r.pdf')[1] == [('/x/r.pdf', False)]
+
+
+def test_voice_reply_sends_voice_note_not_path(mirror, tmp_path):
+    audio = tmp_path / 'cache' / 'audio' / 'tts.ogg'
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b'OggS')
+    reply = f'Short test voice note ♪\n\nMEDIA:{audio}\n[[audio_as_voice]]'
+    assert mirror.on_turn(session_id='canonical', turn_id='t', user_message='send tts', assistant_response=reply)
+    rows = outbox(mirror)
+    assert all('MEDIA:' not in r['body'] or r['kind'] == 'voice' for r in rows)
+    assert any(r['kind'] == 'voice' and r['body'] == str(audio) for r in rows)
+    drain(mirror)
+    mirror.api.send_file.assert_called_once()
+    path, voice, root = mirror.api.send_file.call_args.args
+    assert path == str(audio) and voice is True
+    assert all('MEDIA:' not in c.args[0] for c in mirror.api.send.call_args_list)
+    assert {r['status'] for r in outbox(mirror)} == {'sent'}
+
+
+def test_missing_attachment_fails_without_wedging_queue(mirror):
+    mirror.api.send_file.side_effect = ValueError('Attachment is missing')
+    mirror.on_turn(session_id='canonical', turn_id='t2', user_message='x', assistant_response='hi\nMEDIA:/nope/a.ogg')
+    drain(mirror)
+    statuses = {r['kind']: r['status'] for r in outbox(mirror)}
+    assert statuses['voice'] == 'failed'
+    assert statuses['final'] == 'sent'

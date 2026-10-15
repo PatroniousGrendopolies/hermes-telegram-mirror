@@ -137,6 +137,47 @@ class Telegram:
                 pass
             raise RuntimeError("Could not download that file from Telegram.") from None
 
+    def send_file(self, path: str, voice: bool, root, max_bytes: int = 50 * 1024 * 1024) -> dict:
+        """Multipart sendVoice/sendDocument for a file inside the profile home only."""
+        from pathlib import Path
+        import uuid
+        real = Path(path).expanduser().resolve()
+        if not real.is_file() or not real.is_relative_to(Path(root).resolve()):
+            raise ValueError("Attachment is missing or outside the profile home")
+        if real.stat().st_size > max_bytes:
+            raise ValueError("Attachment exceeds Telegram size limit")
+        method, field = ("sendVoice", "voice") if voice else ("sendDocument", "document")
+        boundary = uuid.uuid4().hex
+        name = re.sub(r'[^A-Za-z0-9._-]', '_', real.name)
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{self.chat_id}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{name}"\r\n'
+                f'Content-Type: application/octet-stream\r\n\r\n').encode() + real.read_bytes() + f'\r\n--{boundary}--\r\n'.encode()
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{self._token}/{method}", data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+        try:
+            try:
+                with self._opener.open(request, timeout=60) as response:
+                    data = json.load(response)
+            except urllib.error.HTTPError as exc:
+                try:
+                    data = json.loads(exc.read())
+                except Exception:
+                    raise UncertainSend("Telegram returned an unreadable HTTP response") from None
+            if not isinstance(data, dict):
+                raise UncertainSend("Telegram returned an invalid response")
+            if not data.get("ok"):
+                raise APIError(int(data.get("error_code", 0)), scrub(data.get("description", "request failed"), self._token),
+                               int((data.get("parameters") or {}).get("retry_after", 0)))
+        except (APIError, UncertainSend):
+            raise
+        except Exception:
+            raise UncertainSend("Telegram network outcome unknown") from None
+        result = data["result"]
+        if result.get("chat", {}).get("id") != self.chat_id or not isinstance(result.get("message_id"), int):
+            raise UncertainSend("Telegram attachment receipt did not match requested target")
+        return result
+
     def send(self, text: str, html: str | None = None, message_id: int | None = None) -> dict:
         text = scrub(text, self._token)
         payload = {

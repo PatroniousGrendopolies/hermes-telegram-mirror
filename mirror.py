@@ -156,7 +156,15 @@ class Mirror:
             return False
         try:
             self.store.set('next_send_at', time.time() + 1.05)
-            result = self.api.send(row['body'], html=row['html'], message_id=row['message_id'])
+            if row['kind'] in ('voice', 'document'):
+                try:
+                    result = self.api.send_file(row['body'], row['kind'] == 'voice', self.home)
+                except ValueError:
+                    self.store.finish_output(row['seq'], 'failed', error='Attachment unavailable')
+                    self.progress.audit(row['kind'], row['id'], None, 'unavailable')
+                    return True
+            else:
+                result = self.api.send(row['body'], html=row['html'], message_id=row['message_id'])
         except APIError as exc:
             if exc.code == 400 and row['html'] and any(s in exc.description.lower() for s in ("parse entities", "unsupported start tag", "can't find end tag")):
                 # Explicit rejection means safe to retry as plain text, in the next rate slot.
