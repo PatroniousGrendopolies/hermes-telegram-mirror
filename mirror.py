@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .compat import Delivery, DeliveryError, gateway_host
 from . import media
-from .store import Store, delivery_key, marker
+from .store import Store, delivery_key, marker, split_media
 from .transport import APIError, Telegram
 from .progress import Progress
 
@@ -154,11 +154,15 @@ class Mirror:
         row = self.store.claim_output()
         if not row:
             return False
+        if row['kind'] not in ('voice', 'document') and 'MEDIA:' in (row['body'] or ''):
+            row = self._extract_media(row)
+            if row is None:
+                return True
         try:
             self.store.set('next_send_at', time.time() + 1.05)
             if row['kind'] in ('voice', 'document'):
                 try:
-                    result = self.api.send_file(row['body'], row['kind'] == 'voice', self.home)
+                    result = self.api.send_file(row['body'], row['kind'] == 'voice', self.media_root())
                 except ValueError:
                     self.store.finish_output(row['seq'], 'failed', error='Attachment unavailable')
                     self.progress.audit(row['kind'], row['id'], None, 'unavailable')
@@ -189,6 +193,27 @@ class Mirror:
             self.progress.audit('edit' if row['message_id'] else row['kind'], row['id'], result['message_id'], 'ok')
             log.info('telegram-mirror sent message_id=%s', result['message_id'])
         return True
+
+    def _extract_media(self, row):
+        """Sender-side safety net: rows queued by hook processes running older code may still
+        carry raw MEDIA: tags. Strip them, queue real attachments, then send the clean text."""
+        body, files = split_media(row['body'])
+        html = split_media(row['html'])[0] if row['html'] else row['html']
+        with self.store.tx() as db:
+            for index, (path, voice) in enumerate(files):
+                db.execute("INSERT OR IGNORE INTO outbox(id,body,html,kind,created,ready) VALUES (?,?,?,?,?,?)",
+                           (f"{row['id']}:media{index}", path, None, 'voice' if voice else 'document', time.time(), 0))
+            if not body.strip():
+                db.execute("UPDATE outbox SET status='sent', body=?, html=NULL WHERE seq=?", (body, row['seq']))
+                return None
+            db.execute("UPDATE outbox SET body=?, html=? WHERE seq=?", (body, html or None, row['seq']))
+        row = dict(row)
+        row['body'], row['html'] = body, html or None
+        return row
+
+    def media_root(self):
+        """Hermes writes TTS/media into the shared ~/.hermes cache, not only the profile home."""
+        return self.home.parent.parent if self.home.parent.name == 'profiles' else self.home
 
     def deliver_one(self):
         row = self.store.claim_input()

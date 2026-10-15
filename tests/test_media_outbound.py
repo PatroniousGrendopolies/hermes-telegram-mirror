@@ -71,3 +71,24 @@ def test_missing_attachment_fails_without_wedging_queue(mirror):
     statuses = {r['kind']: r['status'] for r in outbox(mirror)}
     assert statuses['voice'] == 'failed'
     assert statuses['final'] == 'sent'
+
+
+def test_legacy_queued_row_with_raw_media_tag_is_cleaned_at_send(mirror, tmp_path):
+    # Simulates a hook process running pre-0.3.8 code: the MEDIA tag sits in a plain text row.
+    with mirror.store.tx() as db:
+        db.execute("INSERT INTO outbox(id,body,html,kind,created,ready) VALUES (?,?,?,?,?,0)",
+                   ('turn:x:reply:1', 'Have a sparkly day\n\nMEDIA:/h/.hermes/cache/audio/b.ogg\n[[audio_as_voice]]',
+                    'Have a sparkly day\n\nMEDIA:/h/.hermes/cache/audio/b.ogg\n[[audio_as_voice]]', 'final', 0))
+    drain(mirror)
+    sent_text = [c.args[0] for c in mirror.api.send.call_args_list]
+    assert sent_text == ['Have a sparkly day']
+    assert all('MEDIA:' not in (c.kwargs.get('html') or '') for c in mirror.api.send.call_args_list)
+    assert mirror.api.send_file.call_args.args[:2] == ('/h/.hermes/cache/audio/b.ogg', True)
+
+
+def test_media_root_is_shared_hermes_home_for_named_profiles(tmp_path):
+    home = tmp_path / '.hermes' / 'profiles' / 'chief'
+    home.mkdir(parents=True)
+    settings = dict(chat_id=1, allowlist=[1], user_label='O', bot_label='B', profile='chief', hermes_executable='/x')
+    m = Mirror(home, settings, api=Mock(), delivery=Mock())
+    assert m.media_root() == (tmp_path / '.hermes').resolve()
