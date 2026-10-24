@@ -231,7 +231,13 @@ class Mirror:
             # timeout kill). Nothing is still running: fail this turn visibly, never replay it,
             # and keep the queue moving. Holding here is what silently wedged bots for hours.
             self._heal_turn(row['id'], str(exc))
-        except Exception:
+        except Exception as exc:
+            # Class + location only: messages may carry private context.
+            tb = exc.__traceback__
+            while tb and tb.tb_next:
+                tb = tb.tb_next
+            where = f"{tb.tb_frame.f_code.co_filename.rsplit('/', 1)[-1]}:{tb.tb_lineno}" if tb else '?'
+            log.warning('telegram-mirror delivery raised %s at %s', type(exc).__name__, where)
             with self.store.tx() as db:
                 cur = db.execute("SELECT route,status FROM inbox WHERE id=?", (row['id'],)).fetchone()
             if cur and cur['status'] in ('settled', 'failed'):
@@ -277,9 +283,13 @@ class Mirror:
                 self.store.finish_input(ident, 'pending', error=None)
                 lost.pop(ident, None)
                 continue
-            live = self.delivery.live_owner()
-            owned = bool(live) and live.get('lease_id') == receipt.get('lease_id') \
-                and live.get('live_session_id') == receipt.get('live_session_id')
+            held = getattr(self.delivery, 'holds', lambda r: None)(receipt)
+            if isinstance(held, bool):
+                owned = held
+            else:
+                live = self.delivery.live_owner()
+                owned = bool(live) and live.get('lease_id') == receipt.get('lease_id') \
+                    and live.get('live_session_id') == receipt.get('live_session_id')
             if owned:
                 lost.pop(ident, None)
                 continue

@@ -274,3 +274,59 @@ def test_wrong_profile_registration_is_rejected(mirror, monkeypatch):
     (mirror.store.root / 'mirror.yaml').write_text('profile: test\n')
     with pytest.raises(ValueError, match='different profile'):
         package.register(SimpleNamespace(profile_name='wrong-profile'))
+
+
+def _new_api(live, record=None, holds=True, live_exc=None):
+    """Hermes >= 0.22 shape: no find_canonical_owner; authority FIFO admission."""
+    class PreDialError(ValueError):
+        pass
+
+    def find_live(h):
+        if live_exc:
+            raise live_exc
+        return live
+
+    def owner_holds(h, r):
+        if isinstance(holds, Exception):
+            raise holds
+        return holds
+    return SimpleNamespace(PreDialError=PreDialError, find_canonical_live_owner=find_live,
+                           deliver_to_live_owner=Mock(return_value=record or {'status': 'queued'}),
+                           settle_held_delivery=Mock(), owner_holds_delivery=owner_holds)
+
+
+def test_hermes_022_admits_to_authority_not_cli(mirror, monkeypatch):
+    live = {'session_id': 'canonical', 'profile_home': str(mirror.home), 'canonical': True}
+    api = _new_api(live)
+    monkeypatch.setitem(sys.modules, 'tools', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'tools.bot_live_delivery', api)
+    delivery = Delivery(mirror.home, mirror.settings, mirror.store, mirror.stop)
+    delivery.session = lambda: 'canonical'
+    delivery.run_cli = Mock()
+    mirror.handle_update(update())
+    row = mirror.store.claim_input()
+    assert delivery.deliver(row, marker(row))['status'] == 'waiting'
+    api.deliver_to_live_owner.assert_called_once()
+    delivery.run_cli.assert_not_called()
+    assert rows(mirror, 'inbox')[0]['route'] == 'mailbox'
+
+
+def test_hermes_022_unreachable_authority_uses_cli(mirror, monkeypatch):
+    api = _new_api(None, live_exc=ValueError('profile authority is not ready'))
+    monkeypatch.setitem(sys.modules, 'tools', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'tools.bot_live_delivery', api)
+    delivery = Delivery(mirror.home, mirror.settings, mirror.store, mirror.stop)
+    delivery.session = lambda: 'canonical'
+    delivery.run_cli = Mock(return_value={'status': 'settled', 'route': 'cli', 'reply': 'hi'})
+    mirror.handle_update(update())
+    row = mirror.store.claim_input()
+    assert delivery.deliver(row, marker(row))['status'] == 'settled'
+    api.deliver_to_live_owner.assert_not_called()
+
+
+def test_hermes_022_holds_unknown_never_reruns(mirror, monkeypatch):
+    api = _new_api({'session_id': 'c'}, holds=ValueError('unreachable'))
+    monkeypatch.setitem(sys.modules, 'tools', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'tools.bot_live_delivery', api)
+    delivery = Delivery(mirror.home, mirror.settings, mirror.store, mirror.stop)
+    assert delivery.holds({'status': 'claimed', 'admission_id': 'x'}) is True

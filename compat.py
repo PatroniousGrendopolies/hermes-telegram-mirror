@@ -71,10 +71,13 @@ class Delivery:
             lock.close()
 
     def _deliver(self, row, text):
-        from tools.bot_live_delivery import (
-            find_canonical_owner, find_canonical_live_owner, deliver_to_live_owner,
-        )
         session_id = self.session()
+        try:
+            from tools.bot_live_delivery import find_canonical_owner  # Hermes <= 0.21
+        except ImportError:
+            # Hermes >= 0.22: the host gateway is the profile's Bot Chat authority.
+            return self._deliver_authority(row, text, session_id)
+        from tools.bot_live_delivery import find_canonical_live_owner, deliver_to_live_owner
         owner = find_canonical_owner(self.home)
         if owner:
             live = find_canonical_live_owner(self.home)
@@ -90,6 +93,54 @@ class Delivery:
         self.store.finish_input(row['id'], 'delivering', 'cli')
         return self.run_cli(session_id, text)
 
+    def _deliver_authority(self, row, text, session_id):
+        """Hermes >= 0.22 delivery: admit the turn into the profile authority's durable FIFO
+        (the same door `message_agent` uses). Falls back to the CLI only when no authority is
+        reachable, which is decided BEFORE anything is admitted."""
+        from tools.bot_live_delivery import (
+            PreDialError, deliver_to_live_owner, find_canonical_live_owner, settle_held_delivery,
+        )
+        try:
+            live = find_canonical_live_owner(self.home)
+        except Exception:
+            live = None  # authority not ready: discovery never admits, so the CLI is safe
+        if not live:
+            self.store.finish_input(row['id'], 'delivering', 'cli')
+            return self.run_cli(session_id, text)
+        if live.get('session_id') and live['session_id'] != session_id:
+            raise DeliveryError('Bot Chat authority serves a different session; no turn submitted')
+        from .store import delivery_key
+        key = delivery_key(row['id'], row.get('attempt') or 0)
+        self.store.finish_input(row['id'], 'delivering', 'mailbox')
+        try:
+            record = deliver_to_live_owner(self.home, live, text, delivery_id=key)
+        except PreDialError as exc:
+            # Died before the RPC went out: provably nothing admitted.
+            raise DeliveryError(f'Bot Chat authority unreachable before admission ({type(exc).__name__})') from None
+        except Exception as exc:
+            from tools.bot_failure_reasons import HELD_NOT_SENT
+            data = getattr(exc, 'data', None) or {}
+            if str(exc) != HELD_NOT_SENT or data.get('admitted') is not False:
+                raise  # outcome unknown: the worker parks it as waiting on the receipt
+            record = settle_held_delivery(self.home, live, text, delivery_id=key)
+        if record and record.get('refused'):
+            raise DeliveryError('Bot Chat was busy with another writer; nothing was sent')
+        self.store.finish_input(row['id'], 'waiting', 'mailbox')
+        return {'status': 'waiting', 'route': 'mailbox'}
+
+    def holds(self, receipt):
+        """Hermes >= 0.22: does the authority still hold this admitted turn? None on older
+        Hermes (caller keeps its lease comparison). Unreachable means unknown: keep waiting,
+        never re-run a turn that may be executing."""
+        import importlib
+        mod = importlib.import_module('tools.bot_live_delivery')
+        if hasattr(mod, 'find_canonical_owner') or not hasattr(mod, 'owner_holds_delivery'):
+            return None  # Hermes <= 0.21 lease semantics
+        try:
+            return bool(mod.owner_holds_delivery(self.home, receipt))
+        except Exception:
+            return True
+
     def receipt(self, identity):
         from tools.bot_live_delivery import read_delivery_result
         return read_delivery_result(self.home, identity)
@@ -97,7 +148,10 @@ class Delivery:
     def live_owner(self):
         """Current advertised Bot Chat consumer, or None when no Desktop window owns it."""
         from tools.bot_live_delivery import find_canonical_live_owner
-        return find_canonical_live_owner(self.home)
+        try:
+            return find_canonical_live_owner(self.home)
+        except Exception:
+            return None  # Hermes >= 0.22 raises while the authority is unreachable
 
     def run_cli(self, session_id, text):
         """Public CLI; explicit profile, no shell, no approvals changed, no token in env."""
