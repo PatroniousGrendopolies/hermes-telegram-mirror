@@ -237,7 +237,8 @@ class Mirror:
             while tb and tb.tb_next:
                 tb = tb.tb_next
             where = f"{tb.tb_frame.f_code.co_filename.rsplit('/', 1)[-1]}:{tb.tb_lineno}" if tb else '?'
-            log.warning('telegram-mirror delivery raised %s at %s', type(exc).__name__, where)
+            reason = str(exc)[:80] if type(exc).__name__ == 'GatewayRPCError' else ''  # bounded reason code
+            log.warning('telegram-mirror delivery raised %s at %s %s', type(exc).__name__, where, reason)
             with self.store.tx() as db:
                 cur = db.execute("SELECT route,status FROM inbox WHERE id=?", (row['id'],)).fetchone()
             if cur and cur['status'] in ('settled', 'failed'):

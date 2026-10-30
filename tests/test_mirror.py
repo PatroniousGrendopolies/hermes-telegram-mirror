@@ -330,3 +330,40 @@ def test_hermes_022_holds_unknown_never_reruns(mirror, monkeypatch):
     monkeypatch.setitem(sys.modules, 'tools.bot_live_delivery', api)
     delivery = Delivery(mirror.home, mirror.settings, mirror.store, mirror.stop)
     assert delivery.holds({'status': 'claimed', 'admission_id': 'x'}) is True
+
+
+class GatewayRPCError(Exception):
+    def __init__(self, reason, data=None):
+        super().__init__(reason)
+        self.data = data or {}
+
+
+def _refusing(mirror, monkeypatch, reason):
+    live = {'session_id': 'canonical', 'profile_home': str(mirror.home), 'canonical': True}
+    api = _new_api(live)
+    api.deliver_to_live_owner.side_effect = GatewayRPCError(reason)
+    api.read_delivery_result = lambda h, k: None
+    monkeypatch.setitem(sys.modules, 'tools', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'tools.bot_live_delivery', api)
+    monkeypatch.setitem(sys.modules, 'tools.bot_failure_reasons',
+                        SimpleNamespace(HELD_NOT_SENT='runtime_coordination_required'))
+    delivery = Delivery(mirror.home, mirror.settings, mirror.store, mirror.stop)
+    delivery.session = lambda: 'canonical'
+    delivery._open_user_tail = lambda s: False
+    delivery.run_cli = Mock(return_value={'status': 'settled', 'route': 'cli', 'reply': 'hi'})
+    mirror.handle_update(update())
+    return delivery, mirror.store.claim_input()
+
+
+def test_hermes_022_admission_conflict_falls_back_to_cli(mirror, monkeypatch):
+    delivery, row = _refusing(mirror, monkeypatch, 'admission_conflict')
+    assert delivery.deliver(row, marker(row))['status'] == 'settled'
+    delivery.run_cli.assert_called_once()
+
+
+def test_hermes_022_other_refusal_is_a_known_failure_not_a_spin(mirror, monkeypatch):
+    from telegram_mirror_test.compat import DeliveryError as DE
+    delivery, row = _refusing(mirror, monkeypatch, 'permission_denied')
+    with pytest.raises(DE):
+        delivery.deliver(row, marker(row))
+    delivery.run_cli.assert_not_called()

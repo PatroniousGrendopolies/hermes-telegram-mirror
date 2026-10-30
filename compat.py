@@ -120,6 +120,17 @@ class Delivery:
         except Exception as exc:
             from tools.bot_failure_reasons import HELD_NOT_SENT
             data = getattr(exc, 'data', None) or {}
+            if type(exc).__name__ == 'GatewayRPCError' and str(exc) != HELD_NOT_SENT \
+                    and data.get('admitted') is not True:
+                # A RECEIVED refusal (not a transport failure): the authority admitted nothing.
+                # admission_conflict = the authority can't target this Bot Chat right now (seen
+                # after Hermes 0.22 when the chat's live route isn't a local one). Run the turn
+                # through the CLI instead, unless another writer is mid-turn in the chat.
+                if str(exc) == 'admission_conflict' and self.receipt(key) is None \
+                        and not self._open_user_tail(session_id):
+                    self.store.finish_input(row['id'], 'delivering', 'cli')
+                    return self.run_cli(session_id, text)
+                raise DeliveryError(f'Bot Chat refused the turn ({str(exc)[:60]}); nothing was sent') from None
             if str(exc) != HELD_NOT_SENT or data.get('admitted') is not False:
                 raise  # outcome unknown: the worker parks it as waiting on the receipt
             record = settle_held_delivery(self.home, live, text, delivery_id=key)
@@ -127,6 +138,16 @@ class Delivery:
             raise DeliveryError('Bot Chat was busy with another writer; nothing was sent')
         self.store.finish_input(row['id'], 'waiting', 'mailbox')
         return {'status': 'waiting', 'route': 'mailbox'}
+
+    def _open_user_tail(self, session_id):
+        """True when the Bot Chat's last turn is a user message (someone is mid-turn)."""
+        try:
+            with sqlite3.connect(f"file:{self.home / 'state.db'}?mode=ro", uri=True, timeout=10) as db:
+                r = db.execute("SELECT role FROM messages WHERE session_id=? AND role IN ('user','assistant') "
+                               "ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
+            return bool(r) and r[0] == 'user'
+        except sqlite3.Error:
+            return True  # unknown: never risk two writers
 
     def holds(self, receipt):
         """Hermes >= 0.22: does the authority still hold this admitted turn? None on older
