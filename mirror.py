@@ -418,9 +418,14 @@ class Mirror:
                     break
                 
                 self.stop.wait(5)
-        except Exception:
-            log.error('telegram-mirror worker startup failed; check Keychain, bot identity and webhook configuration')
-            self.store.set('startup_error', 'Worker startup failed; no credential details logged')
+        except Exception as exc:
+            import traceback
+            tb = traceback.extract_tb(exc.__traceback__)
+            where = f'{os.path.basename(tb[-1].filename)}:{tb[-1].lineno}' if tb else '?'
+            # Class + location only: messages may carry the token or a token-bearing URL.
+            log.error('telegram-mirror worker startup failed (%s at %s); check Keychain, bot identity and webhook configuration',
+                      type(exc).__name__, where)
+            self.store.set('startup_error', f'Worker startup failed ({type(exc).__name__} at {where}); no credential details logged')
         finally:
             # Do NOT release leadership while a worker may still be inside an HTTP/CLI call.
             # Normal process exit releases flock. Unload retains it until all workers finish.
