@@ -93,6 +93,40 @@ class Delivery:
         self.store.finish_input(row['id'], 'delivering', 'cli')
         return self.run_cli(session_id, text)
 
+    def reset(self):
+        """/new from Telegram: the same ``session.mutate reset`` Desktop/ACP send for /new.
+        Returns a short user-facing line; never raises (a refusal changes nothing)."""
+        try:
+            from tools.bot_live_delivery import _authority_rpc, find_canonical_live_owner
+        except ImportError:
+            return 'This Hermes version cannot start a new chat from Telegram; use /new in the desktop app.'
+        try:
+            session_id = self.session()
+        except Exception:
+            return 'This bot has no Bot Chat yet, so there is nothing to reset.'
+        try:
+            live = find_canonical_live_owner(self.home)
+        except Exception:
+            live = None
+        if not live:
+            return 'Hermes is not running for this bot right now, so no new chat was started. Try again in a minute.'
+        if live.get('session_id') and live['session_id'] != session_id:
+            return 'This bot is attached to a different chat right now; no reset was done.'
+        try:
+            snap = _authority_rpc(self.home, 'session.resume', {'session_id': session_id})
+            result = _authority_rpc(self.home, 'session.mutate', {
+                'session_id': session_id, 'request_id': uuid.uuid4().hex,
+                'expected_revision': snap['revision'], 'expected_generation': snap['execution_generation'],
+                'operation': 'reset', 'payload': {}}) or {}
+        except Exception as exc:
+            reason = str(exc)[:60]
+            if 'busy' in reason or 'executing' in reason or 'conflict' in reason:
+                return 'I am still working on something, so no new chat was started. Send /new again once I have replied.'
+            return f'Could not start a new chat ({type(exc).__name__}: {reason}). Nothing was changed.'
+        if result.get('status') not in (None, 'ok', 'applied', 'committed'):
+            return f"No new chat was started ({result.get('status')})."
+        return 'New chat started. Earlier messages stay in the desktop history; I start fresh from here.'
+
     def _deliver_authority(self, row, text, session_id):
         """Hermes >= 0.22 delivery: admit the turn into the profile authority's durable FIFO
         (the same door `message_agent` uses). Falls back to the CLI only when no authority is

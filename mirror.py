@@ -57,7 +57,7 @@ class Mirror:
                 f"Telegram polling: {poll_error or poll_health}\n"
                 f"Bot Chat: {self.delivery.session()}\n"
                 f"Queues: {self.store.summary()}\n"
-                "Text, photos, voice memos and files enter the same Bot Chat. /start, /status and /unhold stay local.\n"
+                "Text, photos, voice memos and files enter the same Bot Chat. /start, /status, /unhold and /new stay local.\n"
                 "Uncertain delivery is held for inspection, never automatically replayed; /unhold releases the queue.")
 
     def handle_update(self, update: dict):
@@ -89,6 +89,10 @@ class Mirror:
         if not isinstance(text, str) or not text.strip():
             return self.store.accept(uid, '', 'This mirror accepts text, photos, voice memos and files.')
         command = text.split(maxsplit=1)[0].split('@', 1)[0]
+        if command in {'/new', '/reset', '/clear'}:
+            reply = self.delivery.reset() if callable(getattr(self.delivery, 'reset', None)) else \
+                'This mirror cannot start a new chat.'
+            return self.store.accept(uid, text, reply, message_id=msg.get('message_id'))
         if command == '/unhold':
             n = self.store.release_held()
             return self.store.accept(uid, text, f'Released {n} held turn(s). Resend anything that still matters.',
