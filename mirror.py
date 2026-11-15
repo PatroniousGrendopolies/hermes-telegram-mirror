@@ -20,7 +20,10 @@ log = logging.getLogger('telegram-mirror')
 class Mirror:
     def __init__(self, home: Path, settings: dict, *, api=None, delivery=None):
         self.home, self.settings = Path(home).resolve(), settings
-        if int(settings['chat_id']) not in settings['allowlist']:
+        # A private destination must be an allowlisted user; a group destination (negative id) is
+        # allowed only when the profile opts into group chats via chat_types.
+        group_ok = int(settings['chat_id']) < 0 and set(settings.get('chat_types') or ['private']) - {'private'}
+        if int(settings['chat_id']) not in settings['allowlist'] and not group_ok:
             raise ValueError('Private destination must be in allowlist')
         self.store = Store(self.home / 'plugin-data' / 'telegram-mirror')
         self.stop = threading.Event()
@@ -71,11 +74,17 @@ class Mirror:
         if (sender.get('id') not in self.settings['allowlist']
                 or sender.get('is_bot', False)
                 or chat.get('id') != self.settings['chat_id']
-                or chat.get('type') != 'private'):
-            log.warning('telegram-mirror ignored unauthorized or unsupported update')
+                or chat.get('type') not in (self.settings.get('chat_types') or ['private'])):
+            # Numeric ids only (no names or text), so a new member or group can be allowlisted.
+            log.warning('telegram-mirror ignored unauthorized or unsupported update '
+                        '(from=%s chat=%s type=%s)', sender.get('id'), chat.get('id'), chat.get('type'))
             self.store.accept(uid, None)
             return None
         text = msg.get('text')
+        if chat.get('type') != 'private' and isinstance(text, str) and text.strip():
+            # Shared group chat: tell the agent who is speaking.
+            who = sender.get('first_name') or 'Someone'
+            text = f'[{who}] {text}'
         if (not isinstance(text, str) or not text.strip()) and media.describe(msg):
             try:
                 kind, path = media.fetch(self.api, msg, self.store.root)
