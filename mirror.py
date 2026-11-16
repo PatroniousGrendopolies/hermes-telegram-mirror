@@ -96,8 +96,12 @@ class Mirror:
                 kind, path = media.fetch(self.api, msg, self.store.root)
             except RuntimeError as exc:
                 return self.store.accept(uid, '', str(exc))
-            except Exception:
-                log.warning('telegram-mirror media download failed')
+            except Exception as exc:
+                tb = exc.__traceback__
+                while tb and tb.tb_next:
+                    tb = tb.tb_next
+                where = f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}" if tb else '?'
+                log.warning('telegram-mirror media download failed: %s at %s', type(exc).__name__, where)
                 return self.store.accept(uid, '', 'Could not download that attachment; please try again.')
             text = media.compose(kind, path, msg.get('caption'), self.settings.get('stt_model', 'base'))
             if chat.get('type') != 'private':
