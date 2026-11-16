@@ -66,13 +66,23 @@ def fetch(api, msg: dict, root: Path):
     media_dir = root / 'media'
     media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(media_dir, 0o700)
-    remote = api.call('getFile', {'file_id': file_id}, timeout=15)
-    remote_path = remote.get('file_path') or ''
-    ext = Path(remote_path).suffix or Path(name).suffix
-    stem = Path(_safe_name(name)).stem
-    dest = media_dir / f"{time.strftime('%Y%m%d_%H%M%S')}_{msg.get('message_id', 0)}_{stem}{ext}"
-    api.download(remote_path, dest, MAX_BYTES)
-    return kind, dest
+    # Transient network failures (a dropped Telegram IP, a slow long memo) used to lose the
+    # attachment for good: retry getFile + download a few times with backoff before giving up.
+    last = None
+    for attempt in range(4):
+        try:
+            remote = api.call('getFile', {'file_id': file_id}, timeout=15)
+            remote_path = remote.get('file_path') or ''
+            ext = Path(remote_path).suffix or Path(name).suffix
+            stem = Path(_safe_name(name)).stem
+            dest = media_dir / f"{time.strftime('%Y%m%d_%H%M%S')}_{msg.get('message_id', 0)}_{stem}{ext}"
+            api.download(remote_path, dest, MAX_BYTES, timeout=180)
+            return kind, dest
+        except Exception as exc:  # noqa: BLE001 - class name only is logged
+            last = exc
+            log.warning('telegram-mirror media download attempt %d failed: %s', attempt + 1, type(exc).__name__)
+            time.sleep(min(30, 3 * (2 ** attempt)))
+    raise last
 
 
 def transcribe(path: Path, model_name: str = 'base') -> str:
