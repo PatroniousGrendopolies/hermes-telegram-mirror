@@ -63,6 +63,13 @@ class Mirror:
                 "Text, photos, voice memos and files enter the same Bot Chat. /start, /status, /unhold and /new stay local.\n"
                 "Uncertain delivery is held for inspection, never automatically replayed; /unhold releases the queue.")
 
+    def _who(self, sender: dict) -> str:
+        """Group sender tag from the configured id->name map (members can rename themselves on
+        Telegram, so a display name could impersonate someone); falls back to the id."""
+        names = self.settings.get('member_names') or {}
+        uid = sender.get('id')
+        return names.get(uid) or names.get(str(uid)) or f'user {uid}'
+
     def handle_update(self, update: dict):
         """The poller and synthetic integration test both call this exact admission path."""
         uid = update.get('update_id')
@@ -83,8 +90,7 @@ class Mirror:
         text = msg.get('text')
         if chat.get('type') != 'private' and isinstance(text, str) and text.strip():
             # Shared group chat: tell the agent who is speaking.
-            who = sender.get('first_name') or 'Someone'
-            text = f'[{who}] {text}'
+            text = f'[{self._who(sender)}] {text}'
         if (not isinstance(text, str) or not text.strip()) and media.describe(msg):
             try:
                 kind, path = media.fetch(self.api, msg, self.store.root)
@@ -95,7 +101,7 @@ class Mirror:
                 return self.store.accept(uid, '', 'Could not download that attachment; please try again.')
             text = media.compose(kind, path, msg.get('caption'), self.settings.get('stt_model', 'base'))
             if chat.get('type') != 'private':
-                text = f"[{sender.get('first_name') or 'Someone'}] {text}"
+                text = f'[{self._who(sender)}] {text}'
             return self.store.accept(uid, text, None, message_id=msg.get('message_id'))
         if not isinstance(text, str) or not text.strip():
             return self.store.accept(uid, '', 'This mirror accepts text, photos, voice memos and files.')
