@@ -94,6 +94,8 @@ class Mirror:
                 log.warning('telegram-mirror media download failed')
                 return self.store.accept(uid, '', 'Could not download that attachment; please try again.')
             text = media.compose(kind, path, msg.get('caption'), self.settings.get('stt_model', 'base'))
+            if chat.get('type') != 'private':
+                text = f"[{sender.get('first_name') or 'Someone'}] {text}"
             return self.store.accept(uid, text, None, message_id=msg.get('message_id'))
         if not isinstance(text, str) or not text.strip():
             return self.store.accept(uid, '', 'This mirror accepts text, photos, voice memos and files.')
