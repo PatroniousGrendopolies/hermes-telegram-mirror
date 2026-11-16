@@ -102,6 +102,15 @@ class Mirror:
                     tb = tb.tb_next
                 where = f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}" if tb else '?'
                 log.warning('telegram-mirror media download failed: %s at %s', type(exc).__name__, where)
+                # Network blips (the Mini's Wi-Fi) used to lose the attachment for good. For a
+                # transport-level failure, do NOT admit the update: the offset stays put, the poll
+                # loop backs off and Telegram redelivers it (file_ids stay valid). Give up after 30 min.
+                if type(exc).__name__ == 'UncertainSend':
+                    pending = self.__dict__.setdefault('_media_retry', {})
+                    first = pending.setdefault(uid, time.time())
+                    if time.time() - first < 1800:
+                        raise
+                    pending.pop(uid, None)
                 return self.store.accept(uid, '', 'Could not download that attachment; please try again.')
             text = media.compose(kind, path, msg.get('caption'), self.settings.get('stt_model', 'base'))
             if chat.get('type') != 'private':
