@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -101,8 +102,12 @@ class Telegram:
             return data["result"]
         except (APIError, UncertainSend):
             raise
-        except Exception:
-            # urllib exceptions include the credential-bearing URL. Never expose them.
+        except Exception as exc:
+            # urllib exceptions include the credential-bearing URL. Never expose them: log class
+            # names only (outer + reason), so getFile/network failures are diagnosable.
+            reason = getattr(exc, 'reason', None)
+            logging.getLogger(__name__).warning(
+                'telegram %s failed: %s/%s', method, type(exc).__name__, type(reason).__name__ if reason is not None else '-')
             raise UncertainSend("Telegram network outcome unknown") from None
 
     def download(self, file_path: str, dest, max_bytes: int, timeout: float = 60):
@@ -130,7 +135,10 @@ class Telegram:
             except OSError:
                 pass
             raise RuntimeError("That file was too large to download.") from None
-        except Exception:
+        except Exception as exc:
+            reason = getattr(exc, 'reason', None)
+            logging.getLogger(__name__).warning(
+                'telegram file download failed: %s/%s', type(exc).__name__, type(reason).__name__ if reason is not None else '-')
             try:
                 os.remove(dest)
             except OSError:
