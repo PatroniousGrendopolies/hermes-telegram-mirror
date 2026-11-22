@@ -22,6 +22,20 @@ class DeliveryError(Exception):
     pass
 
 
+_CHAIN_STEP_SQL = """
+    SELECT child.id FROM sessions parent
+    JOIN sessions child ON child.parent_session_id = parent.id
+    WHERE parent.id = ? AND parent.end_reason = 'compression'
+      AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+      AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+      AND COALESCE(child.source, '') != 'tool'
+    ORDER BY CASE WHEN child.end_reason = 'compression' THEN 0
+                  WHEN child.ended_at IS NULL THEN 1 ELSE 2 END,
+             child.started_at DESC
+    LIMIT 1
+"""
+
+
 def resolve_session(home: Path, override: str | None = None) -> str:
     with sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True) as db:
         if override:
@@ -30,14 +44,17 @@ def resolve_session(home: Path, override: str | None = None) -> str:
             rows = db.execute("SELECT id FROM sessions WHERE title='Bot Chat' AND hidden=1 AND archived=0").fetchall()
     if len(rows) != 1:
         raise DeliveryError("Expected exactly one unarchived hidden Bot Chat; set session_id explicitly")
-    # Compression lineage is a Hermes concern, isolated here rather than reimplemented.
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=home / 'state.db', read_only=True)
-    try:
-        tip = db.get_compression_tip(rows[0][0]) or rows[0][0]
-    finally:
-        db.close()
+    # Hermes 0.23.3 removed SessionDB.get_compression_tip from the plugin surface, so walk the
+    # compression chain read-only ourselves (same rule as Hermes' _CHAIN_STEP_SQL, simplified);
+    # the canonical-Bot-Chat check below still guards the result.
     with sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True) as conn:
+        tip, seen = rows[0][0], {rows[0][0]}
+        for _ in range(1000):
+            row = conn.execute(_CHAIN_STEP_SQL, (tip,)).fetchone()
+            if not row or row[0] in seen:
+                break
+            tip = row[0]
+            seen.add(tip)
         valid = conn.execute("SELECT 1 FROM sessions WHERE id=? AND title='Bot Chat' AND hidden=1 AND archived=0", (tip,)).fetchone()
     if not valid:
         raise DeliveryError('Resolved session is not the active canonical Bot Chat')

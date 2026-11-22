@@ -272,7 +272,16 @@ class Mirror:
                 tb = tb.tb_next
             where = f"{tb.tb_frame.f_code.co_filename.rsplit('/', 1)[-1]}:{tb.tb_lineno}" if tb else '?'
             reason = str(exc)[:80] if type(exc).__name__ == 'GatewayRPCError' else ''  # bounded reason code
-            log.warning('telegram-mirror delivery raised %s at %s %s', type(exc).__name__, where, reason)
+            if isinstance(exc, AttributeError):
+                import re as _re
+                m = _re.search(r"has no attribute '(\w+)'", str(exc))
+                reason = f'attr={m.group(1)}' if m else ''  # an identifier, never message content
+            chain, t = [], exc.__traceback__
+            while t:
+                chain.append(f"{t.tb_frame.f_code.co_filename.rsplit('/', 1)[-1]}:{t.tb_lineno}")
+                t = t.tb_next
+            log.warning('telegram-mirror delivery raised %s at %s %s via %s', type(exc).__name__, where, reason,
+                        ' > '.join(chain[-12:]))
             with self.store.tx() as db:
                 cur = db.execute("SELECT route,status FROM inbox WHERE id=?", (row['id'],)).fetchone()
             if cur and cur['status'] in ('settled', 'failed'):
