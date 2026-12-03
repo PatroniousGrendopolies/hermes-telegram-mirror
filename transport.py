@@ -146,15 +146,27 @@ class Telegram:
             raise RuntimeError("Could not download that file from Telegram.") from None
 
     def send_file(self, path: str, voice: bool, root, max_bytes: int = 50 * 1024 * 1024) -> dict:
-        """Multipart sendVoice/sendDocument for a file inside the profile home only."""
+        """Multipart upload for a file inside an allowed root only (Hermes home, plus any extra
+        `media_roots` the profile opts into in mirror.yaml). Images go as sendPhoto so they show
+        inline, mp4/mov as sendVideo, everything else as sendDocument."""
         from pathlib import Path
         import uuid
         real = Path(path).expanduser().resolve()
-        if not real.is_file() or not real.is_relative_to(Path(root).resolve()):
-            raise ValueError("Attachment is missing or outside the profile home")
-        if real.stat().st_size > max_bytes:
+        roots = [Path(r).expanduser().resolve() for r in (root if isinstance(root, (list, tuple)) else [root])]
+        if not real.is_file() or not any(real.is_relative_to(r) for r in roots):
+            raise ValueError("Attachment is missing or outside the allowed folders")
+        size = real.stat().st_size
+        if size > max_bytes:
             raise ValueError("Attachment exceeds Telegram size limit")
-        method, field = ("sendVoice", "voice") if voice else ("sendDocument", "document")
+        ext = real.suffix.lower()
+        if voice:
+            method, field = "sendVoice", "voice"
+        elif ext in (".jpg", ".jpeg", ".png", ".webp") and size <= 10 * 1024 * 1024:
+            method, field = "sendPhoto", "photo"   # Telegram photo limit 10 MB; bigger stills go as files
+        elif ext in (".mp4", ".mov", ".m4v"):
+            method, field = "sendVideo", "video"
+        else:
+            method, field = "sendDocument", "document"
         boundary = uuid.uuid4().hex
         name = re.sub(r'[^A-Za-z0-9._-]', '_', real.name)
         body = (f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{self.chat_id}\r\n'

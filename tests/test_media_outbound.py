@@ -92,3 +92,35 @@ def test_media_root_is_shared_hermes_home_for_named_profiles(tmp_path):
     settings = dict(chat_id=1, allowlist=[1], user_label='O', bot_label='B', profile='chief', hermes_executable='/x')
     m = Mirror(home, settings, api=Mock(), delivery=Mock())
     assert m.media_root() == (tmp_path / '.hermes').resolve()
+
+
+def test_send_file_routes_by_type_and_respects_media_roots(tmp_path, monkeypatch):
+    import json, transport
+    home, extra, outside = tmp_path / 'home', tmp_path / 'Movies', tmp_path / 'secret'
+    for d in (home, extra, outside):
+        d.mkdir()
+    (extra / 'still.jpg').write_bytes(b'x'); (extra / 'clip.mp4').write_bytes(b'x')
+    (extra / 'notes.zip').write_bytes(b'x'); (outside / 'id_rsa').write_bytes(b'x')
+    api = transport.Telegram.__new__(transport.Telegram)
+    api._token, api.chat_id, calls = 'T', -5, []
+
+    class Resp:
+        def __init__(self, data): self.data = data
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return json.dumps(self.data).encode()
+
+    class Opener:
+        def open(self, req, timeout=0):
+            calls.append(req.full_url.rsplit('/', 1)[1])
+            return Resp({'ok': True, 'result': {'chat': {'id': -5}, 'message_id': 1}})
+    api._opener = Opener()
+    monkeypatch.setattr(transport.json, 'load', lambda r: json.loads(r.read()))
+    roots = [home, str(extra)]
+    for name in ('still.jpg', 'clip.mp4', 'notes.zip'):
+        api.send_file(str(extra / name), False, roots)
+    assert calls == ['sendPhoto', 'sendVideo', 'sendDocument']
+    with pytest.raises(ValueError):
+        api.send_file(str(outside / 'id_rsa'), False, roots)
+    with pytest.raises(ValueError):  # default (no media_roots) still refuses folders outside Hermes home
+        api.send_file(str(extra / 'still.jpg'), False, home)

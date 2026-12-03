@@ -196,7 +196,7 @@ class Mirror:
             self.store.set('next_send_at', time.time() + 1.05)
             if row['kind'] in ('voice', 'document'):
                 try:
-                    result = self.api.send_file(row['body'], row['kind'] == 'voice', self.media_root())
+                    result = self.api.send_file(row['body'], row['kind'] == 'voice', self.media_roots())
                 except ValueError:
                     self.store.finish_output(row['seq'], 'failed', error='Attachment unavailable')
                     self.progress.audit(row['kind'], row['id'], None, 'unavailable')
@@ -248,6 +248,11 @@ class Mirror:
     def media_root(self):
         """Hermes writes TTS/media into the shared ~/.hermes cache, not only the profile home."""
         return self.home.parent.parent if self.home.parent.name == 'profiles' else self.home
+
+    def media_roots(self):
+        """Hermes home plus folders this profile opted into via `media_roots` in mirror.yaml
+        (e.g. cameras: ~/Movies for CCTV stills). Default unchanged: Hermes home only."""
+        return [self.media_root(), *(self.settings.get('media_roots') or [])]
 
     def deliver_one(self):
         row = self.store.claim_input()
